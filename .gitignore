@@ -1,0 +1,15 @@
+.DS_Store
+.vscode/
+
+# PRIVATE: full copy of your board's memory. May contain saved Wi-Fi passwords.
+backup/
+
+# Build files (large, contain personal folder paths)
+devboard_fw/build/
+flipper_app/dist/debug/
+marauder_mod/arduino/
+marauder_mod/build_*
+marauder_mod/build_*.log
+
+# Full copy of the Marauder repository: publish the .patch file instead
+marauder_mod/src/

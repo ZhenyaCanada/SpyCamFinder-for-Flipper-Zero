@@ -1,0 +1,12 @@
+App(
+    appid="cam_finder",
+    name="CamFinder",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="cam_finder_app",
+    sources=["cam_finder.c"],  # keeps tests/ out of the FAP
+    requires=["gui"],
+    stack_size=4 * 1024,
+    fap_category="my app",
+    fap_version="1.1",
+    fap_description="Find hidden Wi-Fi cameras with the ESP32-S2 Wi-Fi devboard running CamFinder firmware or ESP32 Marauder v1.14+ (passive, receive-only)",
+)

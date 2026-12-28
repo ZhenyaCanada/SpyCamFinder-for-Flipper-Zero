@@ -1,0 +1,292 @@
+diff --git a/esp32_marauder/CommandLine.cpp b/esp32_marauder/CommandLine.cpp
+index 971c6dd..501dd36 100644
+--- a/esp32_marauder/CommandLine.cpp
++++ b/esp32_marauder/CommandLine.cpp
+@@ -1,4 +1,5 @@
+ #include "CommandLine.h"
++#include "CamRate.h"
+ #include "SdStreamProtocol.h"
+ #include "mbedtls/base64.h"
+ 
+@@ -278,6 +279,7 @@ void CommandLine::runCommand(String input) {
+   if (cmd_args.get(0) == HELP_CMD) {
+     Serial.println(HELP_HEAD);
+     Serial.println(HELP_CH_CMD);
++    Serial.println(HELP_UPRATE_CMD);
+     Serial.println(HELP_SETTINGS_CMD);
+     Serial.println(HELP_GEOFENCE_CMD);
+     Serial.println(HELP_CLEARAP_CMD_A);
+@@ -722,6 +724,16 @@ void CommandLine::runCommand(String input) {
+   }
+   // GCOVR_EXCL_STOP
+ 
++  // CamFinder add-on: upload-rate report during scanall
++  else if (cmd_args.get(0) == UPRATE_CMD) {
++    const String arg = cmd_args.size() > 1 ? cmd_args.get(1) : "";
++    if (arg == "on" || arg == "all") {
++      camrate_set_min_kbps(arg == "all" ? 1 : 8);
++      camrate_enable(true);
++    }
++    else if (arg == "off") camrate_enable(false);
++    camrate_status();
++  }
+   // Channel command
+   else if (cmd_args.get(0) == CH_CMD) {
+     // Search for channel set arg
+diff --git a/esp32_marauder/CommandLine.h b/esp32_marauder/CommandLine.h
+index bb45495..aebcead 100644
+--- a/esp32_marauder/CommandLine.h
++++ b/esp32_marauder/CommandLine.h
+@@ -57,6 +57,7 @@ extern const String PROGMEM board_target;
+ 
+ // Admin
+ const char PROGMEM CH_CMD[] = "channel";
++const char PROGMEM UPRATE_CMD[] = "uprate";  // CamFinder add-on
+ const char PROGMEM CLEARAP_CMD[] = "clearlist";
+ const char PROGMEM REBOOT_CMD[] = "reboot";
+ const char PROGMEM UPDATE_CMD[] = "update";
+@@ -145,6 +146,7 @@ const char PROGMEM WARDRIVEPOI_CMD[] = "wardrivepoi";
+ // Admin
+ const char PROGMEM HELP_HEAD[] = "============ Commands ============";
+ const char PROGMEM HELP_CH_CMD[] = "channel [-s <channel>]";
++const char PROGMEM HELP_UPRATE_CMD[] = "uprate [on/all/off] (client upload kbit/s during scanall)";
+ const char PROGMEM HELP_CLEARAP_CMD_A[] = "clearlist -a/-c/-s";
+ const char PROGMEM HELP_REBOOT_CMD[] = "reboot";
+ const char PROGMEM HELP_UPDATE_CMD_A[] = "update -s/-w";
+diff --git a/esp32_marauder/WiFiScan.cpp b/esp32_marauder/WiFiScan.cpp
+index c79255d..18889ae 100644
+--- a/esp32_marauder/WiFiScan.cpp
++++ b/esp32_marauder/WiFiScan.cpp
+@@ -1,5 +1,6 @@
+ #include "esp_random.h"
+ #include "WiFiScan.h"
++#include "CamRate.h"
+ #include "StationSelection.h"
+ #ifdef HAS_FACES_KEYBOARD
+   #include "Keyboard.h"
+@@ -7706,6 +7707,10 @@ void WiFiScan::apSnifferCallbackFull(void* buf, wifi_promiscuous_pkt_type_t type
+     }
+   }
+ 
++  // CamFinder add-on: per-client upload rate (no-op unless "uprate on")
++  if ((type == WIFI_PKT_DATA) && (wifi_scan_obj.currentScanMode == WIFI_SCAN_AP_STA))
++    camrate_on_frame(snifferPacket->payload, len, snifferPacket->rx_ctrl.rssi, snifferPacket->rx_ctrl.channel);
++
+   // We got a client possibly associated with AP. Check for AP association
+   //if ((snifferPacket->payload[0] != 0x80) && (wifi_scan_obj.currentScanMode == WIFI_SCAN_AP_STA)) {
+   if ((type == WIFI_PKT_DATA) && (wifi_scan_obj.currentScanMode == WIFI_SCAN_AP_STA)) {
+@@ -12831,6 +12836,8 @@ void WiFiScan::main(uint32_t currentTime)
+       initTime = millis();
+       channelHop();
+     }
++    if (currentScanMode == WIFI_SCAN_AP_STA)
++      camrate_tick(currentTime, this->set_channel);  // CamFinder add-on
+     if ((currentScanMode == WIFI_SCAN_AP) || 
+         (currentScanMode == WIFI_SCAN_PROBE) ||
+         (currentScanMode == WIFI_SCAN_DEAUTH)){
+diff --git a/esp32_marauder/configs.h b/esp32_marauder/configs.h
+index 435a4e1..ed5ca1d 100644
+--- a/esp32_marauder/configs.h
++++ b/esp32_marauder/configs.h
+@@ -66,7 +66,7 @@
+   // five saved WiFi profiles without permanently caching their passwords.
+   #define JSON_SETTING_SIZE 6144
+ 
+-#define MARAUDER_VERSION "v1.21.1"
++#define MARAUDER_VERSION "v1.21.1-cf"
+ 
+   #define GRAPH_REFRESH   100
+ 
+diff --git a/esp32_marauder/CamRate.cpp b/esp32_marauder/CamRate.cpp
+new file mode 100644
+index 0000000..505c175
+--- /dev/null
++++ b/esp32_marauder/CamRate.cpp
+@@ -0,0 +1,159 @@
++// CamFinder add-on: per-device upload rate during scanall. See CamRate.h.
++#include "CamRate.h"
++
++namespace {
++
++constexpr uint8_t MAX_DEV = 48;
++constexpr uint32_t REPORT_MS = 2600;  // about one sweep of channels 1..13
++constexpr uint32_t MIN_KBPS = 8;      // quieter devices are not reported (keeps the UART calm)
++uint32_t min_kbps = MIN_KBPS;         // "uprate all" lowers it to 1 for testing
++constexpr uint8_t MAX_LINES = 12;     // per report, loudest first
++constexpr uint32_t FORGET_REPORTS = 8;  // drop a device after this many silent reports
++
++struct Dev {
++  uint8_t mac[6];
++  uint8_t ch;
++  int8_t rssi;
++  uint32_t bytes;   // to-DS bytes since the last report
++  uint32_t kbps;    // smoothed
++  uint8_t idle;     // reports in a row without traffic
++  bool used;
++};
++
++Dev devs[MAX_DEV];
++uint32_t dwell_ms[15];  // time on each channel since the last report
++volatile bool enabled = false;
++uint32_t frames_total = 0;  // to-DS frames counted since "uprate on" (for "uprate" status)
++uint32_t last_tick = 0;
++uint32_t last_report = 0;
++uint8_t last_ch = 0;
++portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
++
++void reset_locked() {
++  memset(devs, 0, sizeof(devs));
++  memset(dwell_ms, 0, sizeof(dwell_ms));
++}
++
++}  // namespace
++
++void camrate_enable(bool on) {
++  portENTER_CRITICAL(&mux);
++  reset_locked();
++  frames_total = 0;
++  last_tick = last_report = millis();
++  last_ch = 0;
++  enabled = on;
++  portEXIT_CRITICAL(&mux);
++}
++
++bool camrate_enabled() { return enabled; }
++
++void camrate_set_min_kbps(uint32_t k) { min_kbps = k ? k : 1; }
++
++void camrate_status() {
++  uint32_t frames, devices = 0;
++  portENTER_CRITICAL(&mux);
++  frames = frames_total;
++  for (int i = 0; i < MAX_DEV; i++)
++    if (devs[i].used) devices++;
++  portEXIT_CRITICAL(&mux);
++  char buf[96];
++  snprintf(buf, sizeof(buf), "uprate: %s, min %lu kbit/s, %lu frames from %lu devices",
++           enabled ? "on" : "off", (unsigned long)min_kbps, (unsigned long)frames,
++           (unsigned long)devices);
++  Serial.println(buf);
++}
++
++void camrate_on_frame(const uint8_t* p, int len, int8_t rssi, uint8_t ch) {
++  if (!enabled || len < 24 || ch == 0 || ch > 14) return;
++  const uint8_t fc1 = p[1];
++  const bool to_ds = fc1 & 0x01, from_ds = fc1 & 0x02;
++  if (!to_ds || from_ds) return;   // only client -> AP
++  const uint8_t* ta = p + 10;      // transmitter = the uploading client
++  if (ta[0] & 0x01) return;        // multicast transmitter: junk
++
++  portENTER_CRITICAL_ISR(&mux);
++  int slot = -1, free_slot = -1, weakest = -1;
++  for (int i = 0; i < MAX_DEV; i++) {
++    if (!devs[i].used) {
++      if (free_slot < 0) free_slot = i;
++      continue;
++    }
++    if (memcmp(devs[i].mac, ta, 6) == 0) {
++      slot = i;
++      break;
++    }
++    if (weakest < 0 || devs[i].kbps + devs[i].bytes < devs[weakest].kbps + devs[weakest].bytes)
++      weakest = i;
++  }
++  if (slot < 0) {
++    slot = free_slot >= 0 ? free_slot : weakest;  // table full: replace the quietest
++    memset(&devs[slot], 0, sizeof(Dev));
++    memcpy(devs[slot].mac, ta, 6);
++    devs[slot].used = true;
++  }
++  Dev& d = devs[slot];
++  frames_total++;
++  d.bytes += (uint32_t)len;
++  d.ch = ch;
++  d.rssi = rssi;
++  portEXIT_CRITICAL_ISR(&mux);
++}
++
++void camrate_tick(uint32_t now, uint8_t cur_ch) {
++  if (!enabled) return;
++  // a gap (scan stopped, foxhunt ran, ...) is not time spent listening
++  if (last_ch >= 1 && last_ch <= 14 && now - last_tick < 1000) dwell_ms[last_ch] += now - last_tick;
++  last_tick = now;
++  last_ch = cur_ch;
++  if (now - last_report < REPORT_MS) return;
++  last_report = now;
++
++  // Update rates under the lock, print afterwards (printing is slow).
++  struct Line { uint8_t mac[6]; uint8_t ch; int8_t rssi; uint32_t kbps; } lines[MAX_DEV];
++  uint8_t n = 0;
++  portENTER_CRITICAL(&mux);
++  for (int i = 0; i < MAX_DEV; i++) {
++    Dev& d = devs[i];
++    if (!d.used) continue;
++    const uint32_t dw = dwell_ms[d.ch];
++    if (d.bytes && dw) {
++      const uint32_t inst = d.bytes * 8 / dw;  // bytes*8/ms = kbit/s
++      d.kbps = d.kbps ? (d.kbps + inst) / 2 : inst;  // first reading as is
++      d.idle = 0;
++    } else if (dw && ++d.idle >= FORGET_REPORTS) {
++      d.used = false;  // silent for a long while
++      continue;
++    } else if (dw) {
++      d.kbps /= 2;     // was on its channel and heard nothing
++    }
++    d.bytes = 0;
++    if (d.kbps >= min_kbps) {
++      memcpy(lines[n].mac, d.mac, 6);
++      lines[n].ch = d.ch;
++      lines[n].rssi = d.rssi;
++      lines[n].kbps = d.kbps;
++      n++;
++    }
++  }
++  memset(dwell_ms, 0, sizeof(dwell_ms));
++  portEXIT_CRITICAL(&mux);
++
++  // loudest first, at most MAX_LINES
++  for (uint8_t k = 0; k < n && k < MAX_LINES; k++) {
++    uint8_t best = k;
++    for (uint8_t j = k + 1; j < n; j++)
++      if (lines[j].kbps > lines[best].kbps) best = j;
++    if (best != k) {
++      Line t = lines[k];
++      lines[k] = lines[best];
++      lines[best] = t;
++    }
++    char buf[64];
++    snprintf(buf, sizeof(buf), "UPRATE %02x:%02x:%02x:%02x:%02x:%02x %lu %u %d",
++             lines[k].mac[0], lines[k].mac[1], lines[k].mac[2], lines[k].mac[3],
++             lines[k].mac[4], lines[k].mac[5], (unsigned long)lines[k].kbps,
++             lines[k].ch, lines[k].rssi);
++    Serial.println(buf);
++  }
++}
+diff --git a/esp32_marauder/CamRate.h b/esp32_marauder/CamRate.h
+new file mode 100644
+index 0000000..e2449ac
+--- /dev/null
++++ b/esp32_marauder/CamRate.h
+@@ -0,0 +1,22 @@
++#pragma once
++// CamFinder add-on: per-device upload rate during scanall.
++//
++// Off by default; "uprate on" turns it on, "uprate off" (or a reboot) turns it off. While on and
++// scanall is running, Marauder counts the bytes of every to-DS data frame (a client sending to its
++// AP), per transmitter, and every ~2.6 s prints one line per device that uploads:
++//
++//   UPRATE <mac> <kbit/s> <ch> <rssi>
++//
++// kbit/s is measured over the time the radio actually spent on that device's channel (scanall
++// hops channels), smoothed like CamFinder's own firmware does. Receive-only: nothing is sent.
++
++#include <Arduino.h>
++
++void camrate_enable(bool on);
++bool camrate_enabled();
++void camrate_set_min_kbps(uint32_t k);  // reporting floor ("uprate all" sets 1)
++void camrate_status();                  // one status line: on/off, floor, frames, devices
++// From the scanall sniffer callback, for every data frame.
++void camrate_on_frame(const uint8_t* payload, int len, int8_t rssi, uint8_t ch);
++// From the main loop while scanall runs; cur_ch = channel the radio is on now.
++void camrate_tick(uint32_t now_ms, uint8_t cur_ch);
